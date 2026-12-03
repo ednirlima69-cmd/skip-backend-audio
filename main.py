@@ -6,6 +6,7 @@ from pydantic import BaseModel
 from typing import Optional
 import requests
 import os
+import math
 import psycopg2
 import bcrypt
 from jose import JWTError, jwt
@@ -17,6 +18,11 @@ import secrets
 from pydub import AudioSegment
 import io
 import re
+
+try:
+    from num2words import num2words
+except ImportError:
+    num2words = None
 
 app = FastAPI()
 
@@ -39,6 +45,11 @@ FRONTEND_URL = os.getenv("FRONTEND_URL", "https://ai-ek-generator-pro-b35e6--pre
 
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_DAYS = 30
+
+# Editor em camadas: limites e custo
+MAX_MUSIC_BYTES = 15 * 1024 * 1024
+MAX_MIX_SECONDS = 300
+MIX_COST = 2  # gerar a voz custa 1 + exportar com musica custa 2 = 3 no total
 
 security = HTTPBearer()
 
@@ -259,10 +270,13 @@ def save_audio_history(user_id, project_name, texto, tom, audio_url, cloudinary_
     cur.execute("""
         INSERT INTO audio_history (user_id, project_name, texto, tom, audio_url, cloudinary_public_id, has_music)
         VALUES (%s, %s, %s, %s, %s, %s, %s)
+        RETURNING id
     """, (user_id, project_name, texto, tom, audio_url, cloudinary_public_id, has_music))
+    new_id = cur.fetchone()[0]
     conn.commit()
     cur.close()
     conn.close()
+    return new_id
 
 
 def send_email(to: str, subject: str, html: str):
@@ -283,51 +297,97 @@ def send_email(to: str, subject: str, html: str):
     )
 
 
+# =========================
+# TEXTO PARA VOZ: numeros por extenso
+# =========================
+_EMOJI_RE = re.compile("[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F\u200D]+")
+_PHONE_RE = re.compile(r"(?<!\d)(?:\(?\d{2}\)?[\s.]?)?\d{4,5}-\d{4}(?!\d)")
+_CURRENCY_RE = re.compile(r"R\$\s?(\d{1,3}(?:\.\d{3})+|\d+)(?:,(\d{1,2}))?")
+_HOURS_RE = re.compile(r"\b(\d{1,2})\s?[hH](?:(\d{2}))?\b")
+_PERCENT_RE = re.compile(r"(\d+(?:,\d+)?)\s?%")
+_NUMBER_RE = re.compile(r"\d{1,3}(?:\.\d{3})+(?:,\d+)?|\d+(?:,\d+)?")
+
+
+def _words(n: int) -> str:
+    if num2words is None:
+        return str(n)
+    try:
+        return num2words(n, lang="pt_BR").replace(",", "")
+    except Exception:
+        return str(n)
+
+
+def _spell(digits: str) -> str:
+    return " ".join(_words(int(c)) for c in digits if c.isdigit())
+
+
+def _number_to_words(s: str) -> str:
+    try:
+        if re.fullmatch(r"\d{1,3}(?:\.\d{3})+(?:,\d+)?", s):
+            s = s.replace(".", "")
+        if "," in s:
+            inteiro, dec = s.split(",", 1)
+            if len(dec) <= 2 and not dec.startswith("0"):
+                dec_txt = _words(int(dec))
+            else:
+                dec_txt = _spell(dec)
+            return f"{_words(int(inteiro))} vírgula {dec_txt}"
+        if len(s) >= 8:
+            return _spell(s)
+        return _words(int(s))
+    except Exception:
+        return s
+
+
+def _currency_to_words(match) -> str:
+    try:
+        inteiro = int(match.group(1).replace(".", ""))
+        cent_txt = match.group(2)
+        centavos = int(cent_txt.ljust(2, "0")) if cent_txt else 0
+        partes = []
+        if inteiro > 0:
+            partes.append(f"{_words(inteiro)} {'real' if inteiro == 1 else 'reais'}")
+        if centavos > 0:
+            partes.append(f"{_words(centavos)} {'centavo' if centavos == 1 else 'centavos'}")
+        if not partes:
+            return "zero reais"
+        return " e ".join(partes)
+    except Exception:
+        return match.group(0)
+
+
+def _hours_to_words(match) -> str:
+    try:
+        h = int(match.group(1))
+        m = match.group(2)
+        h_txt = "uma" if h == 1 else "duas" if h == 2 else _words(h)
+        txt = f"{h_txt} {'hora' if h == 1 else 'horas'}"
+        if m and int(m) > 0:
+            txt += f" e {_words(int(m))}"
+        return txt
+    except Exception:
+        return match.group(0)
+
+
+def _phone_to_words(match) -> str:
+    partes = [p for p in re.split(r"[\s\-\(\)\.]+", match.group(0).strip()) if p]
+    return ", ".join(_spell(p) for p in partes)
+
+
 def prepare_text_for_tts(text: str) -> str:
-
-    def convert_currency(match):
-        value = match.group(0)
-        value = value.replace("R$", "").replace("R$ ", "").strip()
-        value = value.replace(".", "").replace(",", ".")
-        try:
-            amount = float(value)
-            reais = int(amount)
-            centavos = round((amount - reais) * 100)
-            if centavos > 0:
-                return f"{reais} reais e {centavos} centavos"
-            return f"{reais} reais"
-        except Exception:
-            return match.group(0)
-
-    def convert_percentage(match):
-        return f"{match.group(1)} por cento"
-
-    def convert_decimal(match):
-        inteiro = match.group(1)
-        decimal = match.group(2)
-        return f"{inteiro} e {decimal}"
-
-    def convert_thousands(match):
-        return match.group(0).replace(".", "")
-
-    # Converte valores monetarios primeiro
-    text = re.sub(r"R\$\s?[\d.,]+", convert_currency, text)
-
-    # Converte porcentagens
-    text = re.sub(r"(\d+)%", convert_percentage, text)
-
-    # Converte numeros com ponto de milhar
-    text = re.sub(r"\d{1,3}(?:\.\d{3})+", convert_thousands, text)
-
-    # Converte decimais com virgula ex: 9,50 -> nove e cinquenta
-    text = re.sub(r"(\d+),(\d+)", convert_decimal, text)
-
-    # Remove virgulas soltas entre numeros
-    text = re.sub(r"(\d),(\d)", r"\1 \2", text)
-
-    return text
+    text = _EMOJI_RE.sub("", text)
+    text = _PHONE_RE.sub(_phone_to_words, text)
+    text = _CURRENCY_RE.sub(_currency_to_words, text)
+    text = _HOURS_RE.sub(_hours_to_words, text)
+    text = _PERCENT_RE.sub(lambda m: f"{_number_to_words(m.group(1))} por cento", text)
+    text = _NUMBER_RE.sub(lambda m: _number_to_words(m.group(0)), text)
+    text = re.sub(r"[ \t]{2,}", " ", text)
+    return text.strip()
 
 
+# =========================
+# MIXAGEM
+# =========================
 def mix_audio(voice_bytes: bytes, music_bytes: bytes, music_start_seconds: float = 0, music_offset_seconds: float = 3, music_volume: float = 70, mode: str = "auto") -> bytes:
     voice = AudioSegment.from_mp3(io.BytesIO(voice_bytes))
     music = AudioSegment.from_file(io.BytesIO(music_bytes))
@@ -378,6 +438,58 @@ def mix_audio(voice_bytes: bytes, music_bytes: bytes, music_start_seconds: float
     output = io.BytesIO()
     final.export(output, format="mp3")
     return output.getvalue()
+
+
+def _volume_to_db(percent: float) -> float:
+    percent = max(0.0, min(float(percent), 100.0))
+    if percent <= 0:
+        return -80.0
+    return 20 * math.log10(percent / 100)
+
+
+def compose_layers(
+    voice: AudioSegment,
+    music: AudioSegment,
+    voice_start_seconds: float = 0,
+    voice_volume: float = 100,
+    music_timeline_start_seconds: float = 0,
+    music_trim_start_seconds: float = 0,
+    music_trim_end_seconds: float = 0,
+    music_volume: float = 35,
+    music_fade_in_seconds: float = 0,
+    music_fade_out_seconds: float = 0,
+) -> AudioSegment:
+    # Trecho da musica que o usuario escolheu (ex.: so o refrao)
+    trim_start_ms = max(0, int(music_trim_start_seconds * 1000))
+    if music_trim_end_seconds and music_trim_end_seconds * 1000 > trim_start_ms:
+        trim_end_ms = min(int(music_trim_end_seconds * 1000), len(music))
+    else:
+        trim_end_ms = len(music)
+    clip = music[trim_start_ms:trim_end_ms]
+    if len(clip) <= 0:
+        raise ValueError("O trecho escolhido da musica esta vazio")
+
+    clip = clip.apply_gain(_volume_to_db(music_volume))
+    fade_in_ms = min(max(0, int(music_fade_in_seconds * 1000)), len(clip))
+    fade_out_ms = min(max(0, int(music_fade_out_seconds * 1000)), len(clip))
+    if fade_in_ms > 0:
+        clip = clip.fade_in(fade_in_ms)
+    if fade_out_ms > 0:
+        clip = clip.fade_out(fade_out_ms)
+
+    voice = voice.apply_gain(_volume_to_db(voice_volume))
+
+    voice_start_ms = max(0, int(voice_start_seconds * 1000))
+    music_start_ms = max(0, int(music_timeline_start_seconds * 1000))
+
+    total_ms = max(voice_start_ms + len(voice), music_start_ms + len(clip))
+    if total_ms > MAX_MIX_SECONDS * 1000:
+        raise ValueError(f"A duracao total passa do limite de {MAX_MIX_SECONDS} segundos")
+
+    base = AudioSegment.silent(duration=total_ms, frame_rate=44100).set_channels(2)
+    base = base.overlay(clip, position=music_start_ms)
+    base = base.overlay(voice, position=voice_start_ms)
+    return base
 
 
 @app.get("/")
@@ -794,9 +906,9 @@ def generate_audio(data: AudioRequest, current_user: dict = Depends(get_current_
     if not is_admin:
         deduct_credits(current_user["id"], 1)
 
-    save_audio_history(current_user["id"], data.project_name, data.texto, data.tom, audio_url, upload_result.get("public_id"), False)
+    audio_id = save_audio_history(current_user["id"], data.project_name, data.texto, data.tom, audio_url, upload_result.get("public_id"), False)
 
-    return {"audio_url": audio_url, "message": "Audio gerado com sucesso"}
+    return {"audio_url": audio_url, "audio_id": audio_id, "message": "Audio gerado com sucesso"}
 
 
 @app.post("/audio/generate-with-music")
@@ -870,6 +982,106 @@ async def generate_audio_with_music(
     if not is_admin:
         deduct_credits(current_user["id"], 3)
 
-    save_audio_history(current_user["id"], project_name, texto, tom, audio_url, upload_result.get("public_id"), True)
+    audio_id = save_audio_history(current_user["id"], project_name, texto, tom, audio_url, upload_result.get("public_id"), True)
 
-    return {"audio_url": audio_url, "message": "Audio com musica gerado com sucesso"}
+    return {"audio_url": audio_url, "audio_id": audio_id, "message": "Audio com musica gerado com sucesso"}
+
+
+# =========================
+# EDITOR EM CAMADAS: exporta a voz ja gerada + musica
+# =========================
+@app.post("/audio/mix")
+def mix_layers_endpoint(
+    audio_id: int = Form(...),
+    music_file: UploadFile = File(...),
+    project_name: str = Form("Sem titulo"),
+    voice_start_seconds: float = Form(0),
+    voice_volume: float = Form(100),
+    music_timeline_start_seconds: float = Form(0),
+    music_trim_start_seconds: float = Form(0),
+    music_trim_end_seconds: float = Form(0),
+    music_volume: float = Form(35),
+    music_fade_in_seconds: float = Form(0),
+    music_fade_out_seconds: float = Form(0),
+    current_user: dict = Depends(get_current_user)
+):
+    is_admin = current_user["role"] == "admin"
+
+    if not is_admin and current_user["credits"] < MIX_COST:
+        raise HTTPException(status_code=402, detail=f"Creditos insuficientes. Exportar com musica custa {MIX_COST} creditos.")
+
+    conn = get_connection()
+    cur = conn.cursor()
+    cur.execute("SELECT user_id, audio_url, texto, tom, has_music FROM audio_history WHERE id = %s", (audio_id,))
+    row = cur.fetchone()
+    cur.close()
+    conn.close()
+
+    if not row:
+        raise HTTPException(status_code=404, detail="Audio nao encontrado")
+    owner_id, voice_url, texto, tom, already_music = row
+    if owner_id != current_user["id"] and not is_admin:
+        raise HTTPException(status_code=403, detail="Sem permissao")
+    if already_music:
+        raise HTTPException(status_code=400, detail="Escolha um audio de voz sem musica")
+    if not voice_url:
+        raise HTTPException(status_code=400, detail="Este audio nao tem arquivo disponivel")
+
+    music_bytes = music_file.file.read()
+    if not music_bytes:
+        raise HTTPException(status_code=400, detail="Arquivo de musica vazio")
+    if len(music_bytes) > MAX_MUSIC_BYTES:
+        raise HTTPException(status_code=413, detail="Arquivo de musica muito grande. O limite e 15 MB.")
+
+    try:
+        voice_resp = requests.get(voice_url, timeout=30)
+    except requests.RequestException:
+        raise HTTPException(status_code=502, detail="Nao foi possivel carregar o audio da voz")
+    if voice_resp.status_code != 200:
+        raise HTTPException(status_code=502, detail="Nao foi possivel carregar o audio da voz")
+
+    try:
+        voice = AudioSegment.from_file(io.BytesIO(voice_resp.content), format="mp3")
+        music = AudioSegment.from_file(io.BytesIO(music_bytes))
+    except Exception:
+        raise HTTPException(status_code=400, detail="Nao foi possivel ler o arquivo de audio. Use mp3, wav ou ogg.")
+
+    try:
+        final = compose_layers(
+            voice,
+            music,
+            voice_start_seconds=voice_start_seconds,
+            voice_volume=voice_volume,
+            music_timeline_start_seconds=music_timeline_start_seconds,
+            music_trim_start_seconds=music_trim_start_seconds,
+            music_trim_end_seconds=music_trim_end_seconds,
+            music_volume=music_volume,
+            music_fade_in_seconds=music_fade_in_seconds,
+            music_fade_out_seconds=music_fade_out_seconds,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    buffer = io.BytesIO()
+    final.export(buffer, format="mp3", bitrate="192k")
+
+    public_id = f"audio_mix_{current_user['id']}_{uuid.uuid4().hex[:8]}"
+    try:
+        upload_result = cloudinary.uploader.upload(
+            buffer.getvalue(), resource_type="video", public_id=public_id, folder="ek_generator", format="mp3"
+        )
+    except Exception:
+        raise HTTPException(status_code=502, detail="Falha ao salvar o audio final. Tente novamente.")
+    audio_url = upload_result.get("secure_url")
+
+    if not is_admin:
+        deduct_credits(current_user["id"], MIX_COST)
+
+    new_id = save_audio_history(current_user["id"], project_name, texto, tom, audio_url, upload_result.get("public_id"), True)
+
+    return {
+        "audio_url": audio_url,
+        "audio_id": new_id,
+        "credits_charged": 0 if is_admin else MIX_COST,
+        "message": "Audio com musica exportado com sucesso"
+    }
