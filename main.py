@@ -374,8 +374,28 @@ def _phone_to_words(match) -> str:
     return ", ".join(_spell(p) for p in partes)
 
 
+_NUMERO_RE = re.compile(r"\b(?:[nN][º°]\.?|[nN][úu]mero)\s*\(?(\d{1,6})\)?")
+
+
+def _numero_to_words(match) -> str:
+    # Depois de "nº" / "número": 4 digitos sao lidos em pares (3229 -> trinta e dois vinte e nove)
+    digits = match.group(1)
+    try:
+        if len(digits) == 4 and digits[0] != "0" and digits[2:] != "00":
+            primeiro = _words(int(digits[:2]))
+            if digits[2] == "0":
+                segundo = "zero " + _words(int(digits[3]))
+            else:
+                segundo = _words(int(digits[2:]))
+            return f"número {primeiro} {segundo}"
+        return f"número {_number_to_words(digits)}"
+    except Exception:
+        return match.group(0)
+
+
 def prepare_text_for_tts(text: str) -> str:
     text = _EMOJI_RE.sub("", text)
+    text = _NUMERO_RE.sub(_numero_to_words, text)
     text = _PHONE_RE.sub(_phone_to_words, text)
     text = _CURRENCY_RE.sub(_currency_to_words, text)
     text = _HOURS_RE.sub(_hours_to_words, text)
