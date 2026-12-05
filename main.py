@@ -3,10 +3,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from fastapi.responses import Response
 from pydantic import BaseModel
-from typing import Optional
+from typing import Optional, List
 import requests
 import os
 import math
+import json
 import psycopg2
 import bcrypt
 from jose import JWTError, jwt
@@ -50,6 +51,9 @@ ACCESS_TOKEN_EXPIRE_DAYS = 30
 MAX_MUSIC_BYTES = 15 * 1024 * 1024
 MAX_MIX_SECONDS = 300
 MIX_COST = 2  # gerar a voz custa 1 + exportar com musica custa 2 = 3 no total
+MAX_CLIPS = 30
+MAX_EXTRA_FILES = 5
+MAX_TOTAL_UPLOAD_BYTES = 30 * 1024 * 1024
 
 security = HTTPBearer()
 
@@ -509,6 +513,70 @@ def compose_layers(
     base = AudioSegment.silent(duration=total_ms, frame_rate=44100).set_channels(2)
     base = base.overlay(clip, position=music_start_ms)
     base = base.overlay(voice, position=voice_start_ms)
+    return base
+
+
+def _clip_number(value, name: str, default: float = 0.0) -> float:
+    try:
+        number = float(default if value is None else value)
+    except (TypeError, ValueError):
+        raise ValueError(f"Valor invalido em '{name}'")
+    if math.isnan(number) or math.isinf(number):
+        raise ValueError(f"Valor invalido em '{name}'")
+    return number
+
+
+def compose_clips(sources: dict, clips: list) -> AudioSegment:
+    # Junta varios clipes (da voz e de arquivos enviados) numa unica linha do tempo
+    if not clips:
+        raise ValueError("Nenhum clipe para exportar")
+
+    prepared = []
+    total_ms = 0
+    for i, clip in enumerate(clips, start=1):
+        if not isinstance(clip, dict):
+            raise ValueError(f"Clipe {i} invalido")
+
+        origem = clip.get("source")
+        if origem == "voice":
+            source = sources.get("voice")
+        elif origem == "file":
+            try:
+                source = sources.get(f"file:{int(clip.get('file_index'))}")
+            except (TypeError, ValueError):
+                source = None
+        else:
+            source = None
+        if source is None:
+            raise ValueError(f"Clipe {i}: audio de origem nao encontrado")
+
+        start_ms = max(0, int(_clip_number(clip.get("start"), "start") * 1000))
+        trim_start_ms = max(0, int(_clip_number(clip.get("trim_start"), "trim_start") * 1000))
+        trim_end_ms = int(_clip_number(clip.get("trim_end"), "trim_end") * 1000)
+        if trim_end_ms <= trim_start_ms:
+            trim_end_ms = len(source)
+        trim_end_ms = min(trim_end_ms, len(source))
+
+        piece = source[trim_start_ms:trim_end_ms]
+        if len(piece) <= 0:
+            raise ValueError(f"Clipe {i}: o trecho escolhido esta vazio")
+
+        piece = piece.apply_gain(_volume_to_db(_clip_number(clip.get("volume"), "volume", 100)))
+        fade_in_ms = min(max(0, int(_clip_number(clip.get("fade_in"), "fade_in") * 1000)), len(piece))
+        fade_out_ms = min(max(0, int(_clip_number(clip.get("fade_out"), "fade_out") * 1000)), len(piece))
+        if fade_in_ms > 0:
+            piece = piece.fade_in(fade_in_ms)
+        if fade_out_ms > 0:
+            piece = piece.fade_out(fade_out_ms)
+
+        total_ms = max(total_ms, start_ms + len(piece))
+        if total_ms > MAX_MIX_SECONDS * 1000:
+            raise ValueError(f"A duracao total passa do limite de {MAX_MIX_SECONDS} segundos")
+        prepared.append((start_ms, piece))
+
+    base = AudioSegment.silent(duration=total_ms, frame_rate=44100).set_channels(2)
+    for start_ms, piece in prepared:
+        base = base.overlay(piece, position=start_ms)
     return base
 
 
@@ -1079,6 +1147,111 @@ def mix_layers_endpoint(
             music_fade_in_seconds=music_fade_in_seconds,
             music_fade_out_seconds=music_fade_out_seconds,
         )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    buffer = io.BytesIO()
+    final.export(buffer, format="mp3", bitrate="192k")
+
+    public_id = f"audio_mix_{current_user['id']}_{uuid.uuid4().hex[:8]}"
+    try:
+        upload_result = cloudinary.uploader.upload(
+            buffer.getvalue(), resource_type="video", public_id=public_id, folder="ek_generator", format="mp3"
+        )
+    except Exception:
+        raise HTTPException(status_code=502, detail="Falha ao salvar o audio final. Tente novamente.")
+    audio_url = upload_result.get("secure_url")
+
+    if not is_admin:
+        deduct_credits(current_user["id"], MIX_COST)
+
+    new_id = save_audio_history(current_user["id"], project_name, texto, tom, audio_url, upload_result.get("public_id"), True)
+
+    return {
+        "audio_url": audio_url,
+        "audio_id": new_id,
+        "credits_charged": 0 if is_admin else MIX_COST,
+        "message": "Audio com musica exportado com sucesso"
+    }
+
+
+# =========================
+# EDITOR EM CAMADAS v2: varios clipes, cortes e camadas extras
+# =========================
+@app.post("/audio/mix-layers")
+def mix_layers_v2(
+    audio_id: int = Form(...),
+    layers: str = Form(...),
+    project_name: str = Form("Sem titulo"),
+    files: Optional[List[UploadFile]] = File(None),
+    current_user: dict = Depends(get_current_user)
+):
+    is_admin = current_user["role"] == "admin"
+    files = files or []
+
+    if not is_admin and current_user["credits"] < MIX_COST:
+        raise HTTPException(status_code=402, detail=f"Creditos insuficientes. Exportar com musica custa {MIX_COST} creditos.")
+
+    try:
+        parsed = json.loads(layers)
+        clips = parsed.get("clips") if isinstance(parsed, dict) else None
+    except (ValueError, TypeError):
+        clips = None
+    if not isinstance(clips, list) or not clips:
+        raise HTTPException(status_code=400, detail="Descricao das camadas invalida")
+    if len(clips) > MAX_CLIPS:
+        raise HTTPException(status_code=400, detail=f"Maximo de {MAX_CLIPS} clipes por exportacao")
+    if not files:
+        raise HTTPException(status_code=400, detail="Adicione pelo menos uma musica ou camada de audio")
+    if len(files) > MAX_EXTRA_FILES:
+        raise HTTPException(status_code=400, detail=f"Maximo de {MAX_EXTRA_FILES} arquivos de audio extras")
+
+    conn = get_connection()
+    cur = conn.cursor()
+    cur.execute("SELECT user_id, audio_url, texto, tom, has_music FROM audio_history WHERE id = %s", (audio_id,))
+    row = cur.fetchone()
+    cur.close()
+    conn.close()
+
+    if not row:
+        raise HTTPException(status_code=404, detail="Audio nao encontrado")
+    owner_id, voice_url, texto, tom, already_music = row
+    if owner_id != current_user["id"] and not is_admin:
+        raise HTTPException(status_code=403, detail="Sem permissao")
+    if already_music:
+        raise HTTPException(status_code=400, detail="Escolha um audio de voz sem musica")
+    if not voice_url:
+        raise HTTPException(status_code=400, detail="Este audio nao tem arquivo disponivel")
+
+    file_bytes = []
+    total_bytes = 0
+    for f in files:
+        content = f.file.read()
+        if not content:
+            raise HTTPException(status_code=400, detail="Um dos arquivos de audio esta vazio")
+        if len(content) > MAX_MUSIC_BYTES:
+            raise HTTPException(status_code=413, detail="Arquivo de audio muito grande. O limite e 15 MB por arquivo.")
+        total_bytes += len(content)
+        if total_bytes > MAX_TOTAL_UPLOAD_BYTES:
+            raise HTTPException(status_code=413, detail="Os arquivos juntos passam de 30 MB.")
+        file_bytes.append(content)
+
+    try:
+        voice_resp = requests.get(voice_url, timeout=30)
+    except requests.RequestException:
+        raise HTTPException(status_code=502, detail="Nao foi possivel carregar o audio da voz")
+    if voice_resp.status_code != 200:
+        raise HTTPException(status_code=502, detail="Nao foi possivel carregar o audio da voz")
+
+    try:
+        sources = {"voice": AudioSegment.from_file(io.BytesIO(voice_resp.content), format="mp3")}
+        for index, content in enumerate(file_bytes):
+            sources[f"file:{index}"] = AudioSegment.from_file(io.BytesIO(content))
+    except Exception:
+        raise HTTPException(status_code=400, detail="Nao foi possivel ler um dos arquivos de audio. Use mp3, wav ou ogg.")
+
+    try:
+        final = compose_clips(sources, clips)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
