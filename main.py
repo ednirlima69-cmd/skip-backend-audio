@@ -8,6 +8,7 @@ import requests
 import os
 import math
 import json
+import bisect
 import psycopg2
 import bcrypt
 from jose import JWTError, jwt
@@ -52,6 +53,8 @@ MAX_MUSIC_BYTES = 15 * 1024 * 1024
 MAX_MIX_SECONDS = 300
 MIX_COST = 2  # gerar a voz custa 1 + exportar com musica custa 2 = 3 no total
 MAX_CLIPS = 30
+MAX_ENVELOPE_POINTS = 200
+ENVELOPE_STEP_MS = 10
 MAX_EXTRA_FILES = 5
 MAX_TOTAL_UPLOAD_BYTES = 30 * 1024 * 1024
 
@@ -526,10 +529,57 @@ def _clip_number(value, name: str, default: float = 0.0) -> float:
     return number
 
 
-def compose_clips(sources: dict, clips: list) -> AudioSegment:
+def _parse_envelope(envelope) -> list:
+    # Curva de volume dentro do clipe: [{"t": segundos desde o inicio do pedaco visivel, "db": ganho em dB}]
+    if envelope is None:
+        return []
+    if not isinstance(envelope, list):
+        raise ValueError("Curva de volume invalida")
+    if len(envelope) > MAX_ENVELOPE_POINTS:
+        raise ValueError(f"Maximo de {MAX_ENVELOPE_POINTS} pontos de volume por clipe")
+    points = []
+    for point in envelope:
+        if not isinstance(point, dict) or "t" not in point or "db" not in point:
+            raise ValueError("Cada ponto da curva de volume precisa de 't' e 'db'")
+        t_ms = max(0.0, _clip_number(point.get("t"), "t")) * 1000.0
+        db = max(-60.0, min(_clip_number(point.get("db"), "db"), 12.0))
+        points.append((t_ms, db))
+    points.sort(key=lambda item: item[0])
+    return points
+
+
+def _envelope_db_at(points: list, times: list, t_ms: float) -> float:
+    if t_ms <= times[0]:
+        return points[0][1]
+    if t_ms >= times[-1]:
+        return points[-1][1]
+    i = bisect.bisect_left(times, t_ms)
+    t0, d0 = points[i - 1]
+    t1, d1 = points[i]
+    if t1 == t0:
+        return d1
+    return d0 + (d1 - d0) * (t_ms - t0) / (t1 - t0)
+
+
+def _apply_envelope(piece: AudioSegment, points: list) -> AudioSegment:
+    # Aplica a curva em passos de 10 ms (interpolacao linear em dB entre os pontos)
+    times = [p[0] for p in points]
+    total = len(piece)
+    parts = []
+    for start in range(0, total, ENVELOPE_STEP_MS):
+        end = min(start + ENVELOPE_STEP_MS, total)
+        gain = _envelope_db_at(points, times, (start + end) / 2.0)
+        parts.append(piece[start:end].apply_gain(gain).raw_data)
+    return piece._spawn(b"".join(parts))
+
+
+def compose_clips(sources: dict, clips: list, normalize: bool = False) -> AudioSegment:
     # Junta varios clipes (da voz e de arquivos enviados) numa unica linha do tempo
     if not clips:
         raise ValueError("Nenhum clipe para exportar")
+
+    # Com normalizacao, cada clipe entra 12 dB mais baixo para a soma nao estourar; depois o pico vai a -1 dB
+    headroom_db = -12.0 if normalize else 0.0
 
     prepared = []
     total_ms = 0
@@ -561,7 +611,17 @@ def compose_clips(sources: dict, clips: list) -> AudioSegment:
         if len(piece) <= 0:
             raise ValueError(f"Clipe {i}: o trecho escolhido esta vazio")
 
-        piece = piece.apply_gain(_volume_to_db(_clip_number(clip.get("volume"), "volume", 100)))
+        # Ganho do clipe: gain_db (de -60 a +12 dB) tem prioridade; senao usa volume (0 a 100%)
+        if clip.get("gain_db") is not None:
+            gain_db = max(-60.0, min(_clip_number(clip.get("gain_db"), "gain_db"), 12.0))
+        else:
+            gain_db = _volume_to_db(_clip_number(clip.get("volume"), "volume", 100))
+        piece = piece.apply_gain(gain_db + headroom_db)
+
+        points = _parse_envelope(clip.get("envelope"))
+        if points:
+            piece = _apply_envelope(piece, points)
+
         fade_in_ms = min(max(0, int(_clip_number(clip.get("fade_in"), "fade_in") * 1000)), len(piece))
         fade_out_ms = min(max(0, int(_clip_number(clip.get("fade_out"), "fade_out") * 1000)), len(piece))
         if fade_in_ms > 0:
@@ -577,6 +637,9 @@ def compose_clips(sources: dict, clips: list) -> AudioSegment:
     base = AudioSegment.silent(duration=total_ms, frame_rate=44100).set_channels(2)
     for start_ms, piece in prepared:
         base = base.overlay(piece, position=start_ms)
+
+    if normalize and base.max_dBFS > -90:
+        base = base.apply_gain(min(-1.0 - base.max_dBFS, 40.0))
     return base
 
 
@@ -1251,7 +1314,7 @@ def mix_layers_v2(
         raise HTTPException(status_code=400, detail="Nao foi possivel ler um dos arquivos de audio. Use mp3, wav ou ogg.")
 
     try:
-        final = compose_clips(sources, clips)
+        final = compose_clips(sources, clips, normalize=bool(parsed.get("normalize", False)))
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -1272,9 +1335,12 @@ def mix_layers_v2(
 
     new_id = save_audio_history(current_user["id"], project_name, texto, tom, audio_url, upload_result.get("public_id"), True)
 
+    peak = final.max_dBFS
     return {
         "audio_url": audio_url,
         "audio_id": new_id,
         "credits_charged": 0 if is_admin else MIX_COST,
+        "duration_seconds": round(len(final) / 1000, 1),
+        "peak_dbfs": (round(peak, 1) + 0.0) if peak > -120 else None,
         "message": "Audio com musica exportado com sucesso"
     }
