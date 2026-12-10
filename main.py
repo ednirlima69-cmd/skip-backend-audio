@@ -54,6 +54,7 @@ MAX_MIX_SECONDS = 300
 MIX_COST = 2  # gerar a voz custa 1 + exportar com musica custa 2 = 3 no total
 MANUAL_EXPORT_COST = 5  # editor manual: exportar custa 5 creditos, com ou sem voz gerada
 MAX_CLIPS = 30
+ANNOUNCEMENT_KINDS = ["novidade", "melhoria", "correcao", "aviso"]
 MAX_ENVELOPE_POINTS = 200
 ENVELOPE_STEP_MS = 10
 MAX_EXTRA_FILES = 5
@@ -153,6 +154,17 @@ def create_tables():
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     );
     """)
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS announcements (
+        id SERIAL PRIMARY KEY,
+        title TEXT NOT NULL,
+        message TEXT NOT NULL,
+        kind TEXT DEFAULT 'novidade',
+        created_by INTEGER REFERENCES users(id),
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    );
+    """)
+    cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS notifications_seen_at TIMESTAMP;")
     conn.commit()
     cur.close()
     conn.close()
@@ -208,6 +220,12 @@ class ForgotPasswordRequest(BaseModel):
 class ResetPasswordRequest(BaseModel):
     token: str
     new_password: str
+
+
+class AnnouncementCreate(BaseModel):
+    title: str
+    message: str
+    kind: Optional[str] = "novidade"
 
 
 def create_access_token(data: dict):
@@ -1359,3 +1377,93 @@ def mix_layers_v2(
         "peak_dbfs": (round(peak, 1) + 0.0) if peak > -120 else None,
         "message": "Audio com musica exportado com sucesso"
     }
+
+
+# =========================
+# SINO: novidades e avisos para os clientes
+# =========================
+@app.get("/announcements")
+def list_announcements(current_user: dict = Depends(get_current_user)):
+    conn = get_connection()
+    cur = conn.cursor()
+    cur.execute("SELECT COALESCE(notifications_seen_at, created_at) FROM users WHERE id = %s", (current_user["id"],))
+    row = cur.fetchone()
+    seen_ref = row[0] if row else None
+
+    cur.execute("""
+        SELECT id, title, message, kind, created_at
+        FROM announcements
+        ORDER BY created_at DESC, id DESC
+        LIMIT 20
+    """)
+    rows = cur.fetchall()
+
+    unread = 0
+    if seen_ref is not None:
+        cur.execute("SELECT COUNT(*) FROM announcements WHERE created_at > %s", (seen_ref,))
+        unread = cur.fetchone()[0]
+    cur.close()
+    conn.close()
+
+    items = [
+        {
+            "id": r[0],
+            "title": r[1],
+            "message": r[2],
+            "kind": r[3],
+            "created_at": r[4].strftime("%d/%m/%Y"),
+            "is_new": bool(seen_ref is not None and r[4] > seen_ref),
+        }
+        for r in rows
+    ]
+    return {"unread": unread, "items": items}
+
+
+@app.post("/announcements/read")
+def mark_announcements_read(current_user: dict = Depends(get_current_user)):
+    conn = get_connection()
+    cur = conn.cursor()
+    cur.execute("UPDATE users SET notifications_seen_at = CURRENT_TIMESTAMP WHERE id = %s", (current_user["id"],))
+    conn.commit()
+    cur.close()
+    conn.close()
+    return {"message": "ok"}
+
+
+@app.post("/admin/announcements")
+def create_announcement(data: AnnouncementCreate, admin: dict = Depends(require_admin)):
+    title = (data.title or "").strip()
+    message = (data.message or "").strip()
+    kind = (data.kind or "novidade").strip().lower()
+    if not title or len(title) > 80:
+        raise HTTPException(status_code=400, detail="O titulo precisa ter de 1 a 80 caracteres")
+    if not message or len(message) > 500:
+        raise HTTPException(status_code=400, detail="A mensagem precisa ter de 1 a 500 caracteres")
+    if kind not in ANNOUNCEMENT_KINDS:
+        raise HTTPException(status_code=400, detail="Tipo invalido. Use: " + ", ".join(ANNOUNCEMENT_KINDS))
+
+    conn = get_connection()
+    cur = conn.cursor()
+    cur.execute(
+        "INSERT INTO announcements (title, message, kind, created_by) VALUES (%s, %s, %s, %s) RETURNING id",
+        (title, message, kind, admin["id"])
+    )
+    new_id = cur.fetchone()[0]
+    conn.commit()
+    cur.close()
+    conn.close()
+    return {"id": new_id, "message": "Aviso publicado"}
+
+
+@app.delete("/admin/announcements/{announcement_id}")
+def delete_announcement(announcement_id: int, admin: dict = Depends(require_admin)):
+    conn = get_connection()
+    cur = conn.cursor()
+    cur.execute("DELETE FROM announcements WHERE id = %s", (announcement_id,))
+    deleted = cur.rowcount
+    conn.commit()
+    cur.close()
+    conn.close()
+    if deleted == 0:
+        raise HTTPException(status_code=404, detail="Aviso nao encontrado")
+    return {"message": "Aviso excluido"}
