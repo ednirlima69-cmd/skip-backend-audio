@@ -52,6 +52,7 @@ ACCESS_TOKEN_EXPIRE_DAYS = 30
 MAX_MUSIC_BYTES = 15 * 1024 * 1024
 MAX_MIX_SECONDS = 300
 MIX_COST = 2  # gerar a voz custa 1 + exportar com musica custa 2 = 3 no total
+MANUAL_EXPORT_COST = 5  # editor manual: exportar custa 5 creditos, com ou sem voz gerada
 MAX_CLIPS = 30
 MAX_ENVELOPE_POINTS = 200
 ENVELOPE_STEP_MS = 10
@@ -1240,11 +1241,12 @@ def mix_layers_endpoint(
 
 # =========================
 # EDITOR EM CAMADAS v2: varios clipes, cortes e camadas extras
+# Funciona com a voz gerada (audio_id) e/ou com arquivos enviados pelo usuario
 # =========================
 @app.post("/audio/mix-layers")
 def mix_layers_v2(
-    audio_id: int = Form(...),
     layers: str = Form(...),
+    audio_id: Optional[int] = Form(None),
     project_name: str = Form("Sem titulo"),
     files: Optional[List[UploadFile]] = File(None),
     current_user: dict = Depends(get_current_user)
@@ -1252,39 +1254,47 @@ def mix_layers_v2(
     is_admin = current_user["role"] == "admin"
     files = files or []
 
-    if not is_admin and current_user["credits"] < MIX_COST:
-        raise HTTPException(status_code=402, detail=f"Creditos insuficientes. Exportar com musica custa {MIX_COST} creditos.")
+    if not is_admin and current_user["credits"] < MANUAL_EXPORT_COST:
+        raise HTTPException(status_code=402, detail=f"Creditos insuficientes. O editor manual custa {MANUAL_EXPORT_COST} creditos.")
 
     try:
         parsed = json.loads(layers)
         clips = parsed.get("clips") if isinstance(parsed, dict) else None
     except (ValueError, TypeError):
-        clips = None
+        parsed, clips = {}, None
     if not isinstance(clips, list) or not clips:
         raise HTTPException(status_code=400, detail="Descricao das camadas invalida")
     if len(clips) > MAX_CLIPS:
         raise HTTPException(status_code=400, detail=f"Maximo de {MAX_CLIPS} clipes por exportacao")
     if not files:
-        raise HTTPException(status_code=400, detail="Adicione pelo menos uma musica ou camada de audio")
+        raise HTTPException(status_code=400, detail="Adicione pelo menos um arquivo de audio")
     if len(files) > MAX_EXTRA_FILES:
-        raise HTTPException(status_code=400, detail=f"Maximo de {MAX_EXTRA_FILES} arquivos de audio extras")
+        raise HTTPException(status_code=400, detail=f"Maximo de {MAX_EXTRA_FILES} arquivos de audio")
 
-    conn = get_connection()
-    cur = conn.cursor()
-    cur.execute("SELECT user_id, audio_url, texto, tom, has_music FROM audio_history WHERE id = %s", (audio_id,))
-    row = cur.fetchone()
-    cur.close()
-    conn.close()
+    uses_voice = any(isinstance(c, dict) and c.get("source") == "voice" for c in clips)
+    if uses_voice and audio_id is None:
+        raise HTTPException(status_code=400, detail="Para usar a voz gerada, envie o audio_id. Sem ele, use apenas arquivos enviados.")
 
-    if not row:
-        raise HTTPException(status_code=404, detail="Audio nao encontrado")
-    owner_id, voice_url, texto, tom, already_music = row
-    if owner_id != current_user["id"] and not is_admin:
-        raise HTTPException(status_code=403, detail="Sem permissao")
-    if already_music:
-        raise HTTPException(status_code=400, detail="Escolha um audio de voz sem musica")
-    if not voice_url:
-        raise HTTPException(status_code=400, detail="Este audio nao tem arquivo disponivel")
+    texto = "Montagem manual (arquivos enviados)"
+    tom = "manual"
+    voice_url = None
+    if audio_id is not None:
+        conn = get_connection()
+        cur = conn.cursor()
+        cur.execute("SELECT user_id, audio_url, texto, tom, has_music FROM audio_history WHERE id = %s", (audio_id,))
+        row = cur.fetchone()
+        cur.close()
+        conn.close()
+
+        if not row:
+            raise HTTPException(status_code=404, detail="Audio nao encontrado")
+        owner_id, voice_url, texto, tom, already_music = row
+        if owner_id != current_user["id"] and not is_admin:
+            raise HTTPException(status_code=403, detail="Sem permissao")
+        if uses_voice and already_music:
+            raise HTTPException(status_code=400, detail="Escolha um audio de voz sem musica")
+        if uses_voice and not voice_url:
+            raise HTTPException(status_code=400, detail="Este audio nao tem arquivo disponivel")
 
     file_bytes = []
     total_bytes = 0
@@ -1299,15 +1309,20 @@ def mix_layers_v2(
             raise HTTPException(status_code=413, detail="Os arquivos juntos passam de 30 MB.")
         file_bytes.append(content)
 
-    try:
-        voice_resp = requests.get(voice_url, timeout=30)
-    except requests.RequestException:
-        raise HTTPException(status_code=502, detail="Nao foi possivel carregar o audio da voz")
-    if voice_resp.status_code != 200:
-        raise HTTPException(status_code=502, detail="Nao foi possivel carregar o audio da voz")
+    voice_content = None
+    if uses_voice:
+        try:
+            voice_resp = requests.get(voice_url, timeout=30)
+        except requests.RequestException:
+            raise HTTPException(status_code=502, detail="Nao foi possivel carregar o audio da voz")
+        if voice_resp.status_code != 200:
+            raise HTTPException(status_code=502, detail="Nao foi possivel carregar o audio da voz")
+        voice_content = voice_resp.content
 
     try:
-        sources = {"voice": AudioSegment.from_file(io.BytesIO(voice_resp.content), format="mp3")}
+        sources = {}
+        if voice_content is not None:
+            sources["voice"] = AudioSegment.from_file(io.BytesIO(voice_content), format="mp3")
         for index, content in enumerate(file_bytes):
             sources[f"file:{index}"] = AudioSegment.from_file(io.BytesIO(content))
     except Exception:
@@ -1331,7 +1346,7 @@ def mix_layers_v2(
     audio_url = upload_result.get("secure_url")
 
     if not is_admin:
-        deduct_credits(current_user["id"], MIX_COST)
+        deduct_credits(current_user["id"], MANUAL_EXPORT_COST)
 
     new_id = save_audio_history(current_user["id"], project_name, texto, tom, audio_url, upload_result.get("public_id"), True)
 
@@ -1339,7 +1354,7 @@ def mix_layers_v2(
     return {
         "audio_url": audio_url,
         "audio_id": new_id,
-        "credits_charged": 0 if is_admin else MIX_COST,
+        "credits_charged": 0 if is_admin else MANUAL_EXPORT_COST,
         "duration_seconds": round(len(final) / 1000, 1),
         "peak_dbfs": (round(peak, 1) + 0.0) if peak > -120 else None,
         "message": "Audio com musica exportado com sucesso"
