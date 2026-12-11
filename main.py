@@ -164,6 +164,14 @@ def create_tables():
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     );
     """)
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS announcement_reads (
+        user_id INTEGER REFERENCES users(id),
+        announcement_id INTEGER REFERENCES announcements(id) ON DELETE CASCADE,
+        read_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY (user_id, announcement_id)
+    );
+    """)
     cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS notifications_seen_at TIMESTAMP;")
     conn.commit()
     cur.close()
@@ -1382,52 +1390,120 @@ def mix_layers_v2(
 # =========================
 # SINO: novidades e avisos para os clientes
 # =========================
+def _time_ago(seconds) -> str:
+    s = max(0, int(seconds))
+    if s < 60:
+        return "agora"
+    if s < 3600:
+        return f"há {s // 60} min"
+    if s < 86400:
+        h = s // 3600
+        return f"há {h} hora" if h == 1 else f"há {h} horas"
+    d = s // 86400
+    if d < 30:
+        return f"há {d} dia" if d == 1 else f"há {d} dias"
+    if d < 365:
+        m = d // 30
+        return f"há {m} mês" if m == 1 else f"há {m} meses"
+    y = d // 365
+    return f"há {y} ano" if y == 1 else f"há {y} anos"
+
+
+# Um aviso e "nao lido" quando foi publicado depois da referencia do usuario (cadastro ou "marcar todas")
+# e ele ainda nao o abriu individualmente.
+_UNREAD_SQL = (
+    "(a.created_at > %s AND NOT EXISTS "
+    "(SELECT 1 FROM announcement_reads r WHERE r.announcement_id = a.id AND r.user_id = %s))"
+)
+
+
+def _count_unread(cur, user_id: int) -> int:
+    cur.execute("SELECT COALESCE(notifications_seen_at, created_at) FROM users WHERE id = %s", (user_id,))
+    row = cur.fetchone()
+    if not row or row[0] is None:
+        return 0
+    cur.execute(f"SELECT COUNT(*) FROM announcements a WHERE {_UNREAD_SQL}", (row[0], user_id))
+    return cur.fetchone()[0]
+
+
 @app.get("/announcements")
-def list_announcements(current_user: dict = Depends(get_current_user)):
+def list_announcements(limit: int = 20, only_unread: bool = False, current_user: dict = Depends(get_current_user)):
+    limit = max(1, min(int(limit), 100))
+    user_id = current_user["id"]
     conn = get_connection()
     cur = conn.cursor()
-    cur.execute("SELECT COALESCE(notifications_seen_at, created_at) FROM users WHERE id = %s", (current_user["id"],))
+    cur.execute("SELECT COALESCE(notifications_seen_at, created_at) FROM users WHERE id = %s", (user_id,))
     row = cur.fetchone()
-    seen_ref = row[0] if row else None
+    baseline = row[0] if row else None
+    if baseline is None:
+        cur.close()
+        conn.close()
+        return {"unread": 0, "items": []}
 
-    cur.execute("""
-        SELECT id, title, message, kind, created_at
-        FROM announcements
-        ORDER BY created_at DESC, id DESC
-        LIMIT 20
-    """)
+    query = (
+        "SELECT a.id, a.title, a.message, a.kind, "
+        "EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP - a.created_at))::bigint, "
+        f"{_UNREAD_SQL} FROM announcements a "
+    )
+    params = [baseline, user_id]
+    if only_unread:
+        query += f"WHERE {_UNREAD_SQL} "
+        params += [baseline, user_id]
+    query += "ORDER BY a.created_at DESC, a.id DESC LIMIT %s"
+    params.append(limit)
+    cur.execute(query, params)
     rows = cur.fetchall()
-
-    unread = 0
-    if seen_ref is not None:
-        cur.execute("SELECT COUNT(*) FROM announcements WHERE created_at > %s", (seen_ref,))
-        unread = cur.fetchone()[0]
+    unread = _count_unread(cur, user_id)
     cur.close()
     conn.close()
 
-    items = [
-        {
+    now_brt = datetime.utcnow() - timedelta(hours=3)
+    items = []
+    for r in rows:
+        age = max(0, int(r[4]))
+        items.append({
             "id": r[0],
             "title": r[1],
             "message": r[2],
             "kind": r[3],
-            "created_at": r[4].strftime("%d/%m/%Y"),
-            "is_new": bool(seen_ref is not None and r[4] > seen_ref),
-        }
-        for r in rows
-    ]
+            "created_at": (now_brt - timedelta(seconds=age)).strftime("%d/%m/%Y"),
+            "time_ago": _time_ago(age),
+            "is_new": bool(r[5]),
+        })
     return {"unread": unread, "items": items}
 
 
 @app.post("/announcements/read")
 def mark_announcements_read(current_user: dict = Depends(get_current_user)):
+    # Marca TODAS como lidas
     conn = get_connection()
     cur = conn.cursor()
     cur.execute("UPDATE users SET notifications_seen_at = CURRENT_TIMESTAMP WHERE id = %s", (current_user["id"],))
     conn.commit()
     cur.close()
     conn.close()
-    return {"message": "ok"}
+    return {"message": "ok", "unread": 0}
+
+
+@app.post("/announcements/{announcement_id}/read")
+def mark_announcement_read(announcement_id: int, current_user: dict = Depends(get_current_user)):
+    # Marca UM aviso como lido
+    conn = get_connection()
+    cur = conn.cursor()
+    cur.execute("SELECT 1 FROM announcements WHERE id = %s", (announcement_id,))
+    if not cur.fetchone():
+        cur.close()
+        conn.close()
+        raise HTTPException(status_code=404, detail="Aviso nao encontrado")
+    cur.execute(
+        "INSERT INTO announcement_reads (user_id, announcement_id) VALUES (%s, %s) ON CONFLICT DO NOTHING",
+        (current_user["id"], announcement_id)
+    )
+    conn.commit()
+    unread = _count_unread(cur, current_user["id"])
+    cur.close()
+    conn.close()
+    return {"message": "ok", "unread": unread}
 
 
 @app.post("/admin/announcements")
