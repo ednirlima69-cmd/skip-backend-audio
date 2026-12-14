@@ -69,7 +69,7 @@ cloudinary.config(
 )
 
 VOICES = {
-    "promocional": "ZqE9vIHPcrC35dZv0Svu",
+    "promocional": "BOYge8jiiI3FDxFbbxQr",
     "institucional": "vQCPlzZ469uqVHAX36TF",
     "calmo": "ORgG8rwdAiMYRug8RJwR",
     "entusiasta": "MZxV5lN3cv7hi1376O0m",
